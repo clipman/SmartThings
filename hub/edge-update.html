@@ -53,14 +53,6 @@ body { font-family: var(--sans); background: var(--bg); color: var(--text); min-
 .header-text { flex: 1; min-width: 0; }
 .header-title { font-size: 15px; font-weight: 700; color: var(--text); letter-spacing: -0.3px; }
 .header-sub { font-size: 11px; color: var(--text3); margin-top: 2px; font-family: var(--mono); }
-.ver-badge {
-  font-family: var(--mono); font-size: 10px;
-  color: var(--accent); background: var(--accent-dim);
-  padding: 3px 8px; border-radius: 20px;
-  border: 1px solid rgba(79,156,249,0.25);
-  flex-shrink: 0; display: none;
-}
-
 /* STATUS */
 #status {
   padding: 11px 20px; font-size: 13px; font-weight: 500;
@@ -134,6 +126,7 @@ select {
   cursor: pointer; white-space: nowrap; flex-shrink: 0;
   transition: opacity 0.15s, transform 0.1s;
 }
+.btn-save:disabled, select:disabled { opacity: 0.5; cursor: default; }
 .btn-save:active { opacity: 0.8; transform: scale(0.97); }
 
 /* PAT STATUS */
@@ -219,7 +212,6 @@ select {
     <div class="header-title">엣지드라이버 업데이트</div>
     <div class="header-sub">SmartThings Edge Driver</div>
   </div>
-  <div class="ver-badge" id="ver-label"></div>
 </div>
 
 <div id="status" class="loading">
@@ -235,7 +227,7 @@ select {
     </div>
     <div class="card-body">
       <p class="card-hint">드라이버 업데이트에 PAT가 필요합니다.</p>
-      <p class="card-hint"><a href="https://account.smartthings.com/tokens" target="_blank">발급 페이지</a>에서 "장치/Channels" 권한을 선택하여 발급하세요.</p>
+      <p class="card-hint"><a href="https://account.smartthings.com/tokens" target="_blank" rel="noopener noreferrer">발급 페이지</a>에서 "장치/Channels" 권한을 선택하여 발급하세요. 토큰은 발급 후 24시간 동안만 유효합니다.</p>
       <label>PAT 토큰</label>
       <div class="pat-row">
         <input type="password" id="patInput" placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx">
@@ -280,14 +272,6 @@ function proxyUrl(path) {
   return PROXY + '?url=' + encodeURIComponent(ST_API + path);
 }
 
-var urlParams = new URLSearchParams(location.search);
-var ver = urlParams.get('v');
-if (ver) {
-  var vl = document.getElementById('ver-label');
-  vl.textContent = 'v' + ver;
-  vl.style.display = 'block';
-}
-
 function setStatus(msg, cls) {
   document.getElementById('status-text').textContent = msg;
   document.getElementById('status').className = cls || '';
@@ -303,33 +287,45 @@ function setResult(msg, color) {
   else el.style.borderColor = 'var(--border)';
 }
 
+var memoryPat = '';   // localStorage를 쓸 수 없는 환경 대비
+var isUpdating = false;
+var driverReq = 0;    // 늦게 도착한 이전 Hub 응답 무시용
+
+function escapeHtml(v) {
+  return String(v == null ? '' : v).replace(/[&<>"']/g, function(c) {
+    return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+  });
+}
+
 function getPat() {
+  if (memoryPat) return memoryPat;
   try { return localStorage.getItem('st_pat') || ''; } catch(e) { return ''; }
 }
 
 function savePat() {
   var pat = document.getElementById('patInput').value.trim();
   if (!pat) { updatePatStatus('입력된 PAT가 없습니다.', false); return; }
+  memoryPat = pat;
   try { localStorage.setItem('st_pat', pat); } catch(e) {}
   document.getElementById('patInput').value = '';
-  updatePatStatus(null, true);
+  updatePatStatus();
   loadHubs();
 }
 
 function updatePatStatus(customMsg, isOk) {
   var pat = getPat();
   var el = document.getElementById('pat-status');
-  if (customMsg !== null && customMsg !== undefined) {
+  if (customMsg) {
     el.className = 'pat-status ' + (isOk ? 'pat-ok' : 'pat-err');
-    el.innerHTML = (isOk ? '✅ ' : '⚠️ ') + customMsg;
+    el.textContent = (isOk ? '✅ ' : '⚠️ ') + customMsg;
     return;
   }
   if (pat) {
     el.className = 'pat-status pat-ok';
-    el.innerHTML = '✅ PAT 저장됨 &nbsp;<span class="pat-mono">' + pat.substring(0, 8) + '••••••••</span>';
+    el.innerHTML = '✅ PAT 저장됨 &nbsp;<span class="pat-mono">' + escapeHtml(pat.substring(0, 8)) + '••••••••</span>';
   } else {
     el.className = 'pat-status pat-err';
-    el.innerHTML = '⚠️ 저장된 PAT가 없습니다.';
+    el.textContent = '⚠️ 저장된 PAT가 없습니다.';
   }
 }
 
@@ -341,11 +337,18 @@ async function patFetch(path, opts) {
     { 'Authorization': 'Bearer ' + pat, 'Content-Type': 'application/json' },
     opts.headers || {}
   );
-  return fetch(proxyUrl(path), Object.assign({}, opts, { headers: headers }));
+  var res = await fetch(proxyUrl(path), Object.assign({}, opts, { headers: headers }));
+  if (res.status === 401) updatePatStatus('PAT가 만료되었거나 올바르지 않습니다. 새로 발급해 주세요.', false);
+  return res;
 }
 
 async function loadHubs() {
   if (!getPat()) return;
+  driverReq++;
+  setStatus('Hub 목록 불러오는 중...', 'loading');
+  setResult('드라이버를 탭하면 즉시 업데이트됩니다.');
+  document.getElementById('driverList').innerHTML = '<div class="driver-empty">Hub를 선택하면 드라이버 목록이 표시됩니다.</div>';
+  document.getElementById('hubSel').innerHTML = '<option value="">-- Hub를 선택하세요 --</option>';
   try {
     var res = await patFetch('/devices?type=HUB');
     if (!res.ok) throw new Error('Hub 목록 조회 실패 (' + res.status + ')');
@@ -353,7 +356,7 @@ async function loadHubs() {
     document.getElementById('hubSel').innerHTML =
       '<option value="">-- Hub를 선택하세요 --</option>' +
       (data.items || []).map(function(h) {
-        return '<option value="' + h.deviceId + '">' + h.label + '</option>';
+        return '<option value="' + escapeHtml(h.deviceId) + '">' + escapeHtml(h.label || h.name || h.deviceId) + '</option>';
       }).join('');
     setStatus('Hub를 선택해 주세요', 'ok');
   } catch (e) {
@@ -365,11 +368,13 @@ async function loadHubs() {
 async function loadInstalledDrivers() {
   var hubId = document.getElementById('hubSel').value;
   var listEl = document.getElementById('driverList');
+  var reqId = ++driverReq;
 
   setResult('드라이버를 탭하면 즉시 업데이트됩니다.');
 
   if (!hubId) {
     listEl.innerHTML = '<div class="driver-empty">Hub를 선택하면 드라이버 목록이 표시됩니다.</div>';
+    setStatus('Hub를 선택해 주세요', 'ok');
     return;
   }
 
@@ -377,12 +382,13 @@ async function loadInstalledDrivers() {
   setStatus('드라이버 목록 조회 중...', 'loading');
 
   try {
-    var res = await patFetch('/hubdevices/' + hubId + '/drivers');
+    var res = await patFetch('/hubdevices/' + encodeURIComponent(hubId) + '/drivers');
     if (!res.ok) throw new Error('드라이버 목록 조회 실패 (' + res.status + ')');
 
     var installedDrivers = await res.json();
+    if (reqId !== driverReq) return;
     var custom = installedDrivers.filter(function(d) { return !d.isWWST; });
-    custom.sort(function(a, b) { return a.name.localeCompare(b.name, 'ko'); });
+    custom.sort(function(a, b) { return String(a.name || '').localeCompare(String(b.name || ''), 'ko'); });
 
     if (!custom.length) {
       listEl.innerHTML = '<div class="driver-empty">커스텀 드라이버가 없습니다.</div>';
@@ -391,94 +397,96 @@ async function loadInstalledDrivers() {
     }
 
     listEl.innerHTML = custom.map(function(d) {
-      var v = d.version ? d.version.substring(0, 10) : '-';
-      var safe = d.name.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
-      return '<div class="driver-item" id="item-' + d.driverId + '" ' +
-        'onclick="upgradeDriver(\'' + d.driverId + '\',\'' + d.channelId + '\',\'' + safe + '\')">' +
-        '<div class="driver-item-icon" id="icon-' + d.driverId + '">🔌</div>' +
+      var v = d.version ? String(d.version).substring(0, 10) : '-';
+      return '<div class="driver-item">' +
+        '<div class="driver-item-icon">🔌</div>' +
         '<div class="driver-info">' +
-          '<div class="driver-name">' + d.name + '</div>' +
-          '<div class="driver-ver">' + v + '</div>' +
+          '<div class="driver-name">' + escapeHtml(d.name || d.driverId) + '</div>' +
+          '<div class="driver-ver">' + escapeHtml(v) + '</div>' +
         '</div>' +
-        '<div class="driver-badge" id="badge-' + d.driverId + '">⚡ 업데이트</div>' +
+        '<div class="driver-badge">⚡ 업데이트</div>' +
         '</div>';
     }).join('');
 
+    listEl.querySelectorAll('.driver-item').forEach(function(el, i) {
+      el.addEventListener('click', function() { upgradeDriver(custom[i], el); });
+    });
+
     setStatus(custom.length + '개 드라이버 준비됨', 'ok');
   } catch (e) {
-    listEl.innerHTML = '<div class="driver-empty" style="color:var(--red)">❌ ' + e.message + '</div>';
+    if (reqId !== driverReq) return;
+    listEl.innerHTML = '<div class="driver-empty" style="color:var(--red)">❌ ' + escapeHtml(e.message) + '</div>';
     setStatus('오류 발생', 'error');
   }
 }
 
-async function upgradeDriver(driverId, channelId, driverName) {
+function setItemState(itemEl, state) {
+  var view = {
+    idle:    ['🔌', '⚡ 업데이트'],
+    sync:    ['⏳', '<span class="spin"></span> 동기화 중'],
+    install: ['⏳', '<span class="spin"></span> 설치 중'],
+    done:    ['✅', '✅ 완료']
+  }[state];
+  itemEl.classList.toggle('updating', state === 'sync' || state === 'install');
+  itemEl.classList.toggle('done', state === 'done');
+  itemEl.querySelector('.driver-item-icon').textContent = view[0];
+  itemEl.querySelector('.driver-badge').innerHTML = view[1];
+}
+
+// 업데이트 중에는 Hub 변경과 PAT 저장을 잠금
+function setBusy(busy) {
+  isUpdating = busy;
+  document.getElementById('hubSel').disabled = busy;
+  document.querySelector('.btn-save').disabled = busy;
+}
+
+async function upgradeDriver(driver, itemEl) {
+  if (isUpdating) { setResult('다른 드라이버를 업데이트 중입니다. 완료 후 다시 탭하세요.', '#f5a524'); return; }
+
   var hubId = document.getElementById('hubSel').value;
-  if (!hubId || !driverId || !channelId) { setResult('Hub와 드라이버를 선택하세요.', '#f06570'); return; }
-  var pat = getPat();
-  if (!pat) { setResult('PAT를 먼저 입력하세요.', '#f06570'); return; }
+  var driverId = driver.driverId;
+  var channelId = driver.channelId;
+  var name = driver.name || driverId;
+  if (!hubId || !driverId) { setResult('Hub와 드라이버를 선택하세요.', '#f06570'); return; }
+  if (!channelId) { setResult('❌ [ ' + name + ' ] 채널 정보가 없어 업데이트할 수 없습니다.', '#f06570'); return; }
+  if (!getPat()) { setResult('PAT를 먼저 입력하세요.', '#f06570'); return; }
 
-  var itemEl = document.getElementById('item-' + driverId);
-  var badgeEl = document.getElementById('badge-' + driverId);
-  var iconEl = document.getElementById('icon-' + driverId);
-
-  if (itemEl) itemEl.classList.add('updating');
-  if (badgeEl) badgeEl.innerHTML = '<span class="spin"></span> 동기화 중';
-  if (iconEl) iconEl.textContent = '⏳';
-
-  setResult('[ ' + driverName + ' ] 채널 동기화 중... (1/2)', '#f5a524');
+  var hubPath = encodeURIComponent(hubId);
+  var step = 1;
+  setBusy(true);
+  setItemState(itemEl, 'sync');
+  setResult('[ ' + name + ' ] 채널 동기화 중... (1/2)', '#f5a524');
   setStatus('업데이트 진행 중...', 'loading');
 
   try {
-    var r1 = await fetch(proxyUrl('/distchannels/' + channelId + '/hubs/' + hubId), {
-      method: 'POST',
-      headers: { 'Authorization': 'Bearer ' + pat, 'Content-Type': 'application/json' }
-    });
-    if (r1.status !== 204 && !r1.ok) {
-      var e1 = await r1.text();
-      setResult('❌ 1단계 실패 (' + r1.status + '): ' + e1, '#f06570');
-      setStatus('업데이트 실패', 'error');
-      if (itemEl) itemEl.classList.remove('updating');
-      if (badgeEl) badgeEl.innerHTML = '⚡ 업데이트';
-      if (iconEl) iconEl.textContent = '🔌';
-      return;
-    }
+    var r1 = await patFetch('/distchannels/' + encodeURIComponent(channelId) + '/hubs/' + hubPath, { method: 'POST' });
+    if (!r1.ok) throw new Error('(' + r1.status + ') ' + await r1.text());
 
-    if (badgeEl) badgeEl.innerHTML = '<span class="spin"></span> 설치 중';
-    setResult('[ ' + driverName + ' ] 드라이버 설치 중... (2/2)', '#f5a524');
+    step = 2;
+    setItemState(itemEl, 'install');
+    setResult('[ ' + name + ' ] 드라이버 설치 중... (2/2)', '#f5a524');
 
-    var r2 = await fetch(proxyUrl('/hubdevices/' + hubId + '/drivers/' + driverId), {
+    var r2 = await patFetch('/hubdevices/' + hubPath + '/drivers/' + encodeURIComponent(driverId), {
       method: 'PUT',
-      headers: { 'Authorization': 'Bearer ' + pat, 'Content-Type': 'application/json' },
       body: JSON.stringify({ channelId: channelId })
     });
+    if (!r2.ok) throw new Error('(' + r2.status + ') ' + await r2.text());
 
-    if (r2.status === 204 || r2.ok) {
-      setResult('✅ [ ' + driverName + ' ] 업데이트 완료! 허브에 최신 버전이 설치됩니다.', '#3dd68c');
-      setStatus('업데이트 완료 ✓', 'ok');
-      if (itemEl) { itemEl.classList.remove('updating'); itemEl.classList.add('done'); }
-      if (badgeEl) badgeEl.innerHTML = '✅ 완료';
-      if (iconEl) iconEl.textContent = '✅';
-    } else {
-      var e2 = await r2.text();
-      setResult('❌ 2단계 실패 (' + r2.status + '): ' + e2, '#f06570');
-      setStatus('업데이트 실패', 'error');
-      if (itemEl) itemEl.classList.remove('updating');
-      if (badgeEl) badgeEl.innerHTML = '⚡ 업데이트';
-      if (iconEl) iconEl.textContent = '🔌';
-    }
+    setItemState(itemEl, 'done');
+    setResult('✅ [ ' + name + ' ] 업데이트 요청 완료! 허브에 최신 버전이 설치됩니다.', '#3dd68c');
+    setStatus('업데이트 요청 완료 ✓', 'ok');
   } catch (e) {
-    setResult('❌ 오류: ' + e.message, '#f06570');
-    setStatus('오류 발생', 'error');
-    if (itemEl) itemEl.classList.remove('updating');
-    if (badgeEl) badgeEl.innerHTML = '⚡ 업데이트';
-    if (iconEl) iconEl.textContent = '🔌';
+    setItemState(itemEl, 'idle');
+    setResult('❌ ' + step + '단계 실패: ' + e.message, '#f06570');
+    setStatus('업데이트 실패', 'error');
+  } finally {
+    setBusy(false);
   }
 }
 
 async function init() {
   updatePatStatus();
   if (getPat()) {
-    setStatus('Hub 목록 불러오는 중...', 'loading');
     await loadHubs();
   } else {
     setStatus('PAT를 입력해 주세요', 'error');
